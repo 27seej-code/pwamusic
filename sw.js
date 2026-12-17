@@ -1,5 +1,6 @@
-// 50720f97afeb is replaced with the commit id on deploy, so every push is a new version
-const CACHE = "seal-player-50720f97afeb";
+// Change this on every release: it is what tells installed apps there is a new version.
+// Songs are NOT in this cache (they are in IndexedDB), so a new version never removes them.
+const CACHE = "seal-player-2026.12.17";
 const SHELL = ["./", "./manifest.json", "./icons/icon-192.png", "./icons/icon-512.png", "./icons/apple-touch-icon.png", "./icons/icon-maskable-512.png"];
 
 // Safari refuses to show a page from a response that went through a redirect
@@ -43,6 +44,7 @@ self.addEventListener("activate", (event) => {
 // Every page URL (/, /index.html, ?query) is served from the one saved app shell.
 self.addEventListener("fetch", (event) => {
   const req = event.request;
+  if (req.cache === "no-store") return;   // "Force update" wants the real file, not the saved one
   if (req.method !== "GET" || new URL(req.url).origin !== location.origin) return;
   const key = req.mode === "navigate" ? "./" : req;
   event.respondWith(

@@ -43,6 +43,14 @@ iOS Safari will not install a PWA or run a service worker from a `file://` path.
 - **Search**: the search bar filters whichever list you're looking at (library or an open playlist).
 - **Lock screen controls**: play/pause/skip/seek show up on the iPhone lock screen and Control Center while a track is loaded.
 
+## Settings worth knowing
+
+- **Download all songs**: saves every song as a normal audio file in a `.zip` (large libraries are split into parts). On iPhone choose "Save to Files".
+- **Fix silent endings**: YouTube `.m4a` files used to show double length on iPhone, with silence at the end. New downloads are fixed as they arrive and older songs are repaired in place the first time this version opens, without re-encoding.
+- **Force update**: fetches the newest version right away. Songs, playlists and settings are kept. Don't delete the home screen icon to update: iOS deletes the library with it.
+
+When releasing a new version, change the `CACHE` name at the top of `sw.js`; that is what makes installed apps update.
+
 ## Known iOS limitations (not bugs, just how Safari works)
 
 - Safari can occasionally clear site storage if the app goes unused for a long time (Apple's storage eviction policy). If your library disappears after weeks of not opening it, you'll need to re-import songs.

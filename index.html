@@ -520,6 +520,7 @@
   let repeatMode = loadPref("repeat", "off"); // off | all | one
   if (!["off","all","one"].includes(repeatMode)) repeatMode = "off";
   let currentObjectUrl = null;
+  let loadedBlob = null;         // the audio actually in the player (a song can be repaired while it plays)
 
   let selecting = false;
   const selected = new Set();
@@ -1017,6 +1018,188 @@
     return out;
   }
 
+  /* ================= Silent-ending fix ================= */
+  // YouTube's .m4a files are "fragmented": the header already states the full length and the audio follows in
+  // pieces. iPhone counts both, so a 3:00 song shows as 6:00 with silence at the end. This repacks the very same
+  // audio data (nothing is re-encoded) as a normal .m4a. Returns null when the file doesn't need it, and throws
+  // when the file looks damaged, in which case callers keep the original.
+  async function defragMp4(blob){
+    const type4 = (v, p) => String.fromCharCode(v.getUint8(p), v.getUint8(p+1), v.getUint8(p+2), v.getUint8(p+3));
+    const bad = () => { throw new Error("Unexpected m4a layout"); };
+    // look at the box headers only, so normal files are skipped without loading them
+    let pos = 0, moovAt = -1, moovSize = 0;
+    for (let n = 0; n < 50 && pos + 8 <= blob.size; n++){
+      const h = new DataView(await blob.slice(pos, pos + 8).arrayBuffer());
+      const size = h.getUint32(0), t = type4(h, 4);
+      if (n === 0 && t !== "ftyp") return null;
+      if (t === "moov"){ moovAt = pos; moovSize = size; break; }
+      if (size < 8) return null;
+      pos += size;
+    }
+    if (moovAt < 0) return null;
+
+    const boxes = (v, a, b) => {
+      const out = [];
+      while (a + 8 <= b){
+        let size = v.getUint32(a), head = 8;
+        if (size === 1){ size = v.getUint32(a+8) * 4294967296 + v.getUint32(a+12); head = 16; }
+        else if (size === 0) size = b - a;
+        if (size < head || a + size > b) bad();
+        out.push({ t: type4(v, a+4), at: a, body: a + head, end: a + size });
+        a += size;
+      }
+      return out;
+    };
+    const mv = new DataView(await blob.slice(moovAt, moovAt + moovSize).arrayBuffer());
+    const kids = (v, b) => boxes(v, b.body, b.end);
+    const need = (list, t) => list.find(b => b.t === t) || bad();
+    const moov = kids(mv, boxes(mv, 0, mv.byteLength)[0]);
+    const mvex = moov.find(b => b.t === "mvex");
+    if (!mvex) return null;                                     // already a normal file
+    if (moov.filter(b => b.t === "trak").length !== 1) return null; // video + audio: leave alone
+
+    const bytes = (b) => new Uint8Array(mv.buffer.slice(b.at, b.end));
+    const trak = kids(mv, need(moov, "trak")), mdia = kids(mv, need(trak, "mdia"));
+    const minf = kids(mv, need(mdia, "minf")), stbl = kids(mv, need(minf, "stbl"));
+    const mvhd = bytes(need(moov, "mvhd")), tkhd = bytes(need(trak, "tkhd")), mdhd = bytes(need(mdia, "mdhd"));
+    const view = (u8) => new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const movieScale = view(mvhd).getUint32(mvhd[8] === 1 ? 28 : 20);
+    const mediaScale = view(mdhd).getUint32(mdhd[8] === 1 ? 28 : 20);
+    if (!movieScale || !mediaScale) bad();
+    const trex = need(kids(mv, mvex), "trex").body;
+    const defDur = mv.getUint32(trex + 12), defSize = mv.getUint32(trex + 16);
+
+    // collect every sample from the fragments
+    const buf = await blob.arrayBuffer(), v = new DataView(buf);
+    const sizes = [], durs = [], chunks = [];
+    let mediaDur = 0, dataBytes = 0;
+    for (const moof of boxes(v, 0, buf.byteLength).filter(b => b.t === "moof")){
+      for (const traf of kids(v, moof).filter(b => b.t === "traf")){
+        const parts = kids(v, traf), tf = need(parts, "tfhd").body;
+        const tfl = v.getUint32(tf) & 0xFFFFFF;
+        let p = tf + 8, base = moof.at, fDur = defDur, fSize = defSize;
+        if (tfl & 1){ base = v.getUint32(p) * 4294967296 + v.getUint32(p+4); p += 8; }
+        if (tfl & 2) p += 4;
+        if (tfl & 8){ fDur = v.getUint32(p); p += 4; }
+        if (tfl & 16) fSize = v.getUint32(p);
+        let next = base;
+        for (const trun of parts.filter(b => b.t === "trun")){
+          const fl = v.getUint32(trun.body) & 0xFFFFFF, count = v.getUint32(trun.body + 4);
+          let q = trun.body + 8;
+          if (fl & 1){ next = base + v.getInt32(q); q += 4; }
+          if (fl & 4) q += 4;
+          const start = next;
+          for (let i = 0; i < count; i++){
+            let d = fDur, s = fSize;
+            if (fl & 0x100){ d = v.getUint32(q); q += 4; }
+            if (fl & 0x200){ s = v.getUint32(q); q += 4; }
+            if (fl & 0x400) q += 4;
+            if (fl & 0x800){ if (v.getUint32(q)) bad(); q += 4; }
+            if (q > trun.end || !s) bad();
+            durs.push(d); sizes.push(s); mediaDur += d; next += s;
+          }
+          if (start < 0 || next > buf.byteLength) bad();        // cut-off download
+          if (count){ chunks.push({ start, size: next - start, count }); dataBytes += next - start; }
+        }
+      }
+    }
+    if (!sizes.length || !mediaDur) bad();
+
+    const u32 = (...n) => { const o = new Uint8Array(n.length * 4), d = new DataView(o.buffer); n.forEach((x, i) => d.setUint32(i * 4, x)); return o; };
+    const u32s = (arr) => { const o = new Uint8Array(arr.length * 4), d = new DataView(o.buffer); for (let i = 0; i < arr.length; i++) d.setUint32(i * 4, arr[i]); return o; };
+    const box = (t, ...parts) => {
+      const size = 8 + parts.reduce((a, x) => a + x.length, 0), o = new Uint8Array(size);
+      new DataView(o.buffer).setUint32(0, size);
+      for (let i = 0; i < 4; i++) o[4 + i] = t.charCodeAt(i);
+      let at = 8; for (const x of parts){ o.set(x, at); at += x.length; }
+      return o;
+    };
+    const setDur = (u8, v0, v1, val) => {
+      const d = view(u8);
+      if (u8[8] === 1){ d.setUint32(v1, Math.floor(val / 4294967296)); d.setUint32(v1 + 4, val >>> 0); }
+      else d.setUint32(v0, val);
+    };
+
+    // a single edit (encoder start trim) is kept, with its real length; anything else is dropped
+    let edit = null, shownDur = mediaDur;
+    const edts = trak.find(b => b.t === "edts");
+    if (edts){
+      const el = kids(mv, edts).find(b => b.t === "elst");
+      if (el && mv.getUint32(el.body + 4) === 1){
+        const v1 = mv.getUint8(el.body) === 1;
+        const skip = v1 ? mv.getUint32(el.body + 20) : mv.getInt32(el.body + 12);
+        if (skip > 0 && skip < mediaDur){
+          shownDur = mediaDur - skip;
+          edit = box("edts", box("elst", u32(0, 1, Math.round(shownDur * movieScale / mediaScale), skip, 0x10000)));
+        }
+      }
+    }
+    const movieDur = Math.round(shownDur * movieScale / mediaScale);
+    setDur(mvhd, 24, 32, movieDur); setDur(tkhd, 28, 36, movieDur); setDur(mdhd, 24, 32, mediaDur);
+
+    const stts = [], stsc = [];
+    for (const d of durs){ if (stts.length && stts[stts.length-1] === d) stts[stts.length-2]++; else stts.push(1, d); }
+    chunks.forEach((c, i) => { if (!stsc.length || stsc[stsc.length-2] !== c.count) stsc.push(i + 1, c.count, 1); });
+    const ftyp = box("ftyp", new TextEncoder().encode("M4A \0\0\0\0M4A mp42isom"));
+    const build = (offsets) => {
+      const table = box("stbl", bytes(need(stbl, "stsd")),
+        box("stts", u32(0, stts.length / 2), u32s(stts)), box("stsc", u32(0, stsc.length / 3), u32s(stsc)),
+        box("stsz", u32(0, 0, sizes.length), u32s(sizes)), box("stco", u32(0, offsets.length), u32s(offsets)));
+      const info = box("minf", ...minf.filter(b => b.t !== "stbl").map(bytes), table);
+      const media = box("mdia", mdhd, ...mdia.filter(b => b.t !== "mdhd" && b.t !== "minf").map(bytes), info);
+      return box("moov", mvhd, box("trak", tkhd, ...(edit ? [edit] : []), media));
+    };
+    let off = ftyp.length + build(chunks.map(() => 0)).length + 8;
+    const offsets = chunks.map(c => { const o = off; off += c.size; return o; });
+    const mdatHead = u32(dataBytes + 8, 0x6d646174);            // "mdat"
+    const out = new Blob([ftyp, build(offsets), mdatHead, ...chunks.map(c => new Uint8Array(buf, c.start, c.size))], { type: blob.type || "audio/mp4" });
+    return { blob: out, duration: shownDur / mediaScale };
+  }
+
+  // for songs on their way in: the fixed file, or the original if there's nothing to fix
+  async function cleanAudio(file){
+    try {
+      const f = await defragMp4(file);
+      if (!f) return file;
+      const out = file.name ? new File([f.blob], file.name, { type: f.blob.type }) : f.blob;
+      out._duration = f.duration;
+      return out;
+    } catch { return file; }
+  }
+
+  // Songs saved before the fix: repaired one by one, in place. The old audio is only replaced once the new file
+  // is complete and this device has opened it at the right length; otherwise that song is left as it was.
+  let repairing = false;
+  async function repairLibrary(onProgress){
+    if (repairing) return null;
+    repairing = true;
+    let fixed = 0, failed = 0, n = 0;
+    try {
+      for (const s of songs.slice()){
+        if (onProgress) onProgress(++n, songs.length);
+        if (!s.blob) continue;
+        try {
+          const f = await defragMp4(s.blob);
+          if (!f) continue;
+          const dur = await canPlayFile(f.blob);
+          if (typeof dur !== "number" || Math.abs(dur - f.duration) > 2) throw new Error("check failed");
+          if (!songById(s.id)) continue;                        // deleted meanwhile
+          const old = { blob: s.blob, duration: s.duration };
+          s.blob = f.blob; s.duration = f.duration;
+          try { await reqToPromise(tx("songs","readwrite").put(s)); }
+          catch (err) { Object.assign(s, old); throw err; }
+          fixed++;
+          // use the stored copy from here on, so repaired songs don't pile up in memory
+          const saved = await reqToPromise(tx("songs","readonly").get(s.id)).catch(() => null);
+          if (saved && saved.blob) s.blob = saved.blob;
+        } catch { failed++; }
+      }
+      if (!failed) savePref("silenceFix", "1");                 // else try again next launch
+    } finally { repairing = false; }
+    if (fixed){ renderCurrentView(); updateNowPlayingUI(); }
+    return { fixed, failed };
+  }
+
   // Expands zips, drops non-audio, checks playability, then imports.
   async function importAny(picked){
     if (!picked.length) return;
@@ -1058,11 +1241,13 @@
     const existing = new Set(songs.map(s => s.name + "|" + (s.blob && s.blob.size)));
     const targetPl = currentTab === "playlists" ? playlistById(openPlaylistId) : null;
     let added = 0, skipped = 0;
-    for (const file of files){
-      const name = baseName(file.name);
+    for (const original of files){
+      const name = baseName(original.name);
+      if (existing.has(name + "|" + original.size)){ skipped++; continue; }
+      const file = await cleanAudio(original);
       if (existing.has(name + "|" + file.size)){ skipped++; continue; } // skip duplicates
       const song = { name, blob: file, addedAt: Date.now(), ...(extra || {}) };
-      if (!song.duration && file._duration) song.duration = file._duration;
+      if (file._duration) song.duration = file._duration;
       song.id = await Store.addSong(song);
       songs.push(song);
       existing.add(name + "|" + file.size);
@@ -1260,6 +1445,7 @@
     if (!song) return;
     currentSongId = songId;
     if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
+    loadedBlob = song.blob;
     currentObjectUrl = URL.createObjectURL(song.blob);
     audio.src = currentObjectUrl;
     audio.loop = repeatMode === "one";
@@ -1390,7 +1576,7 @@
     lastSec = -1; updateProgress(); updatePositionState();
     // remember the real length so the library can show it
     const song = songById(currentSongId);
-    if (song && isFinite(audio.duration) && Math.round(song.duration || 0) !== Math.round(audio.duration)){
+    if (song && song.blob === loadedBlob && isFinite(audio.duration) && Math.round(song.duration || 0) !== Math.round(audio.duration)){
       song.duration = audio.duration;
       reqToPromise(tx("songs","readwrite").put(song)).catch(() => {});
       $("fpInfo").textContent = songInfo(song);
@@ -1690,8 +1876,12 @@
       <label class="setRow"><span>Max boost colour</span><input type="color" id="sColMax" value="${fx.colors.max}"></label>
       <div class="sheetAction" id="sColReset" style="color:var(--ink-dim)">Reset colours</div>
       <h4>Library</h4>
+      <div class="sheetAction" id="sDownloadAll">Download all songs…<small style="display:block;color:var(--ink-dim);font-size:12px;margin-top:2px">Save every song as a normal audio file, in a .zip</small></div>
+      <div class="sheetAction" id="sRepair">Fix silent endings<small style="display:block;color:var(--ink-dim);font-size:12px;margin-top:2px">Repairs YouTube songs that show double length. Runs by itself once; tap to run it again.</small></div>
       <div class="sheetAction" id="sBackup">Back up library…<small style="display:block;color:var(--ink-dim);font-size:12px;margin-top:2px">Save all songs and playlists to one file</small></div>
       <div class="sheetAction" id="sRestore">Restore from backup…<small style="display:block;color:var(--ink-dim);font-size:12px;margin-top:2px">Use this when moving to a new phone or new web address</small></div>
+      <h4>App</h4>
+      <div class="sheetAction" id="sForce">Force update<small style="display:block;color:var(--ink-dim);font-size:12px;margin-top:2px">Get the newest version now. Songs and playlists are kept. <span id="sVersion"></span></small></div>
       <input type="file" id="restoreInput" accept=".sealbackup,application/octet-stream">`);
 
     $("sBass").addEventListener("change", e => { boost.bass = e.target.checked; saveBoost(); });
@@ -1724,6 +1914,17 @@
       $("sColBass").value = fx.colors.bass; $("sColUltra").value = fx.colors.ultra; $("sColMax").value = fx.colors.max;
       saveFx();
     });
+    $("sDownloadAll").addEventListener("click", downloadAllSongs);
+    $("sForce").addEventListener("click", forceUpdate);
+    $("sRepair").addEventListener("click", async () => {
+      const r = await repairLibrary((n, total) => toast(`Checking ${n}/${total}…`));
+      if (!r) toast("Already running…");
+      else toast(r.failed ? `Fixed ${r.fixed}, ${r.failed} left unchanged` : r.fixed ? `Fixed ${r.fixed} song${r.fixed === 1 ? "" : "s"}` : "All songs are fine");
+    });
+    if (window.caches) caches.keys().then(keys => {
+      const k = keys.filter(x => x.startsWith("seal-player-")).pop(), el = $("sVersion");
+      if (k && el) el.textContent = "Version " + k.slice(12);
+    }).catch(() => {});
     $("sBackup").addEventListener("click", backupLibrary);
     $("sRestore").addEventListener("click", () => $("restoreInput").click());
     $("restoreInput").addEventListener("change", e => { const f = e.target.files && e.target.files[0]; if (f) restoreLibrary(f); });
@@ -1749,18 +1950,7 @@
     const header = new TextEncoder().encode(JSON.stringify({ v: 1, created: Date.now(), songs: meta, playlists }));
     const file = new File([BK_MAGIC, String(header.length).padStart(12, "0"), header, ...parts],
       `seal-library-${new Date().toISOString().slice(0,10)}.sealbackup`, { type: "application/octet-stream" });
-    try {
-      if (navigator.canShare && navigator.canShare({ files: [file] })){
-        await navigator.share({ files: [file], title: "Seal library backup" });
-        toast("Backup saved");
-        return;
-      }
-    } catch (err) { if (err && err.name === "AbortError") return; }
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(file); a.download = file.name;
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    toast("Backup downloaded");
+    if (await saveFile(file, "Seal library backup")) toast("Backup saved");
   }
 
   async function restoreLibrary(file){
@@ -1778,12 +1968,14 @@
       const idMap = new Map();
       let added = 0;
       for (const m of header.songs || []){
-        const key = m.name + "|" + m.audio.size;
+        let key = m.name + "|" + m.audio.size;
         if (existing.has(key)){ idMap.set(m.id, existing.get(key)); continue; }
         // copy bytes out of the backup file so the song survives after the file is gone
-        const blob = new Blob([await piece(m.audio).arrayBuffer()], { type: m.audio.type });
+        const blob = await cleanAudio(new Blob([await piece(m.audio).arrayBuffer()], { type: m.audio.type }));
+        key = m.name + "|" + blob.size;   // older backups hold the unfixed version of a song we may already have
+        if (existing.has(key)){ idMap.set(m.id, existing.get(key)); continue; }
         const song = { name: m.name, blob, addedAt: m.addedAt || Date.now() };
-        if (m.duration) song.duration = m.duration;
+        if (blob._duration || m.duration) song.duration = blob._duration || m.duration;
         if (m.ytId) song.ytId = m.ytId;
         if (m.art) song.art = new Blob([await piece(m.art).arrayBuffer()], { type: m.art.type || "image/jpeg" });
         song.id = await Store.addSong(song);
@@ -1801,6 +1993,126 @@
     } catch (err) {
       toast((err && err.message) || "Restore failed");
     }
+  }
+
+  /* ================= Download all songs (.zip) ================= */
+  const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+  function crc32(u8){ let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+  function songExt(song){
+    const named = song.blob.name && AUDIO_EXT.test(song.blob.name) ? extOf(song.blob.name) : "";
+    if (named) return named;
+    const t = (song.blob.type || "").split(";")[0];
+    return t === "audio/mp4" || t === "audio/x-m4a" ? "m4a" : t === "video/mp4" ? "mp4"
+      : Object.keys(MIME_BY_EXT).find(k => MIME_BY_EXT[k] === t) || "m4a";
+  }
+  async function makeZip(list, names, onSong, stopped){
+    const parts = [], dir = [], enc = new TextEncoder();
+    let off = 0, dirSize = 0;
+    for (const s of list){
+      if (stopped()) return null;
+      const crc = crc32(new Uint8Array(await s.blob.arrayBuffer()));
+      const name = enc.encode(names.get(s.id)), d = new Date(s.addedAt || Date.now()), size = s.blob.size;
+      const time = d.getHours() << 11 | d.getMinutes() << 5 | d.getSeconds() >> 1;
+      const date = Math.max(0, d.getFullYear() - 1980) << 9 | (d.getMonth() + 1) << 5 | d.getDate();
+      // fields shared by the local and central headers (0x800 = names are UTF-8, method 0 = stored as is)
+      const common = (v, p) => {
+        [20, 0x800, 0, time, date].forEach((x, i) => v.setUint16(p + i * 2, x, true));
+        v.setUint32(p + 10, crc, true); v.setUint32(p + 14, size, true); v.setUint32(p + 18, size, true); v.setUint16(p + 22, name.length, true);
+      };
+      const lh = new DataView(new ArrayBuffer(30)); lh.setUint32(0, 0x04034b50, true); common(lh, 4);
+      const ch = new DataView(new ArrayBuffer(46)); ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); common(ch, 6); ch.setUint32(42, off, true);
+      parts.push(lh, name, s.blob); dir.push(ch, name);
+      off += 30 + name.length + size; dirSize += 46 + name.length;
+      onSong();
+    }
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true); end.setUint16(8, list.length, true); end.setUint16(10, list.length, true);
+    end.setUint32(12, dirSize, true); end.setUint32(16, off, true);
+    return new Blob([...parts, ...dir, end], { type: "application/zip" });
+  }
+
+  // Zips are prepared first and saved with a separate tap: iPhone only opens the save sheet straight after a tap.
+  async function downloadAllSongs(){
+    const list = songs.filter(s => s.blob).sort((a,b) => a.name.localeCompare(b.name));
+    if (!list.length){ toast("Library is empty"); return; }
+    const names = new Map(), used = new Set();
+    for (const s of list){
+      const base = s.name.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").replace(/^\.+|[. ]+$/g, "").slice(0, 120) || "Song", ext = "." + songExt(s);
+      let nm = base + ext;
+      for (let i = 2; used.has(nm.toLowerCase()); i++) nm = `${base} (${i})${ext}`;
+      used.add(nm.toLowerCase()); names.set(s.id, nm);
+    }
+    // big libraries become several zips so the phone can handle each one
+    const groups = [[]]; let size = 0;
+    for (const s of list){
+      if (size && size + s.blob.size > 500 * 1048576){ groups.push([]); size = 0; }
+      groups[groups.length - 1].push(s); size += s.blob.size;
+    }
+    let closed = false, done = 0;
+    showSheet(`<h3>Download all songs</h3><div class="sheetNote" id="zipNote"></div><div id="zipFiles"></div>`, () => { closed = true; });
+    const note = $("zipNote"), box = $("zipFiles");
+    const progress = () => { note.textContent = `Preparing ${done} of ${list.length} songs… keep this open.`; };
+    progress();
+    try {
+      for (let g = 0; g < groups.length; g++){
+        const zip = await makeZip(groups[g], names, () => { done++; if (!closed) progress(); }, () => closed);
+        if (!zip || closed) return;
+        const file = new File([zip], `seal-songs-${new Date().toISOString().slice(0,10)}${groups.length > 1 ? `-part${g+1}` : ""}.zip`, { type: "application/zip" });
+        const b = document.createElement("div");
+        b.className = "sheetAction"; b.style.color = "var(--accent)";
+        const label = `Save ${groups.length > 1 ? `part ${g+1} of ${groups.length}` : "songs"} (${fmtSize(file.size)})`;
+        b.textContent = label;
+        b.addEventListener("click", async () => { if (await saveFile(file, "Seal songs")) b.textContent = label + " ✓"; });
+        box.appendChild(b);
+      }
+      note.textContent = `${list.length} song${list.length === 1 ? "" : "s"} ready. Tap below, then choose "Save to Files" on iPhone.`;
+    } catch (err) { if (!closed) note.textContent = "Couldn't prepare the download: " + ((err && err.message) || err); }
+  }
+
+  // share sheet where there is one (iPhone), normal download elsewhere; false = cancelled
+  async function saveFile(file, title){
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [file] })){
+        await navigator.share({ files: [file], title });
+        return true;
+      }
+    } catch (err) { if (err && err.name === "AbortError") return false; }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(file); a.download = file.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    return true;
+  }
+
+  /* ================= Force update ================= */
+  // Fetches the newest app files and reloads. Only the app's file cache is touched: songs, playlists and
+  // settings live in IndexedDB / localStorage, which are never cleared here.
+  async function forceUpdate(){
+    if (!navigator.onLine){ toast("You're offline"); return; }
+    toast("Updating…");
+    try {
+      const res = await fetch("./?fresh=" + Date.now(), { cache: "no-store" });
+      const html = await res.text();
+      if (!res.ok || !html.includes(DB_NAME)) throw new Error("bad page"); // e.g. a Wi-Fi login page
+      const sw = navigator.serviceWorker, reg = sw && await sw.getRegistration();
+      if (reg){
+        await reg.update();
+        const w = reg.installing || reg.waiting;
+        if (w){
+          const until = (ok, target, ev, ms) => new Promise(r => {
+            if (ok()) return r();
+            const t = setTimeout(r, ms);
+            target.addEventListener(ev, () => { if (ok()){ clearTimeout(t); r(); } });
+          });
+          await until(() => w.state !== "installing", w, "statechange", 30000);
+          w.postMessage("update");
+          await until(() => w.state === "activated" || w.state === "redundant", w, "statechange", 5000);
+        }
+      }
+      if (window.caches) for (const k of await caches.keys())
+        if (k.startsWith("seal-player-")) await (await caches.open(k)).put("./", new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } }));
+      location.reload();
+    } catch { toast("Update failed. Check your connection."); }
   }
 
   /* ================= Song lengths for older songs ================= */
@@ -1927,7 +2239,13 @@
     renderCurrentView();
     // ask the browser not to evict saved songs when the device is low on space
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{});
-    setTimeout(fillMissingDurations, 3000);
+    setTimeout(async () => {
+      if (loadPref("silenceFix", "0") !== "1"){
+        const r = await repairLibrary();
+        if (r && r.fixed) toast(`Removed extra silence from ${r.fixed} song${r.fixed === 1 ? "" : "s"}`);
+      }
+      fillMissingDurations();
+    }, 3000);
   }
   boot().catch(err => { libraryListEl.innerHTML = `<div class="empty"><b>Storage error</b>${escapeHtml(err && err.message || err)}</div>`; });
 })();
