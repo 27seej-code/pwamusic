@@ -1,6 +1,8 @@
 // Change this on every release: it is what tells installed apps there is a new version.
 // Songs are NOT in this cache (they are in IndexedDB), so a new version never removes them.
-const CACHE = "seal-player-2026.12.17";
+const CACHE = "seal-player-2026.12.17b";
+// true = this release installs itself at once; false = ask first ("Update available", 30 s)
+const FORCE = true;
 const SHELL = ["./", "./manifest.json", "./icons/icon-192.png", "./icons/icon-512.png", "./icons/apple-touch-icon.png", "./icons/icon-maskable-512.png"];
 
 // Safari refuses to show a page from a response that went through a redirect
@@ -23,7 +25,7 @@ self.addEventListener("install", (event) => {
         fetch(u, { cache: "reload" }).then((res) => store(cache, u, res)).catch(() => {})
       )))
       // first install takes over straight away; later versions wait for the page to say "update"
-      .then(() => { if (!self.registration.active) return self.skipWaiting(); })
+      .then(() => { if (FORCE || !self.registration.active) return self.skipWaiting(); })
   );
 });
 
